@@ -5,7 +5,7 @@
   const width = 1440, height = 810;
   const get = id => document.getElementById(id);
   let source = '', title = '', originalFile = null, frame = null, token = '', pending = null;
-  let captures = [], runtimePromise = null, runIssues = [], editionRunning = false;
+  let captures = [], runtimePromise = null, runIssues = [], editionRunning = false, editionModules = null;
   const dialog = get('html-classroom');
 
   function download(bytes, mime, name) {
@@ -131,7 +131,36 @@
     });
   }
 
-  function documentSource(raw, channel, edition = false) {
+  function encodeBase64(bytes) {
+    const chunks = [];
+    for (let start = 0; start < bytes.length; start += 16384) {
+      chunks.push(String.fromCharCode(...bytes.subarray(start, start + 16384)));
+    }
+    return btoa(chunks.join(''));
+  }
+
+  async function fetchModule(path) {
+    for (const timeout of [32000, 42000]) {
+      try {
+        const response = await fetch(path, { signal: AbortSignal.timeout(timeout) });
+        if (response.ok) return new Uint8Array(await response.arrayBuffer());
+      } catch { /* Retry a slow transfer once. */ }
+    }
+    throw Error('正文导出组件加载失败。请刷新网页再试，也可以使用单文件转换器。');
+  }
+
+  async function loadEditionModules() {
+    if (global.FeixiangOffline?.edition) return global.FeixiangOffline.edition;
+    if (!editionModules) {
+      editionModules = Promise.all([
+        fetchModule('./dom-to-pptx.js.gz?v=1').then(bytes => encodeBase64(fflate.gunzipSync(bytes))),
+        fetchModule('./edition-frame.js?v=1').then(encodeBase64)
+      ]).catch(error => { editionModules = null; throw error; });
+    }
+    return editionModules;
+  }
+
+  function documentSource(raw, channel, edition = []) {
     const doc = new DOMParser().parseFromString(raw, 'text/html');
     doc.querySelectorAll('script').forEach(script => script.setAttribute('nonce', nonce));
     doc.querySelectorAll('base, meta[http-equiv="refresh" i]').forEach(node => node.remove());
@@ -139,24 +168,14 @@
     helper.setAttribute('nonce', nonce);
     helper.textContent = '(' + bridge.toString() + ')(' + JSON.stringify(channel) + ');';
     doc.head.prepend(helper);
-    if (edition) {
-      const files = ['../dom-to-pptx.bundle.js', './edition-frame.js?v=1'];
-      for (const [index, path] of files.entries()) {
-        const script = doc.createElement('script');
-        script.setAttribute('nonce', nonce);
-        script.dataset.channel = channel;
-        const encoded = global.FeixiangOffline?.edition?.[index];
-        if (encoded) {
-          script.textContent = '(()=>{const s=document.createElement("script");' +
-            's.setAttribute("nonce",' + JSON.stringify(nonce) + ');s.dataset.channel=' + JSON.stringify(channel) + ';' +
-            's.textContent=new TextDecoder().decode(Uint8Array.from(atob(' + JSON.stringify(encoded) + '),c=>c.charCodeAt(0)));' +
-            'document.head.append(s);})();';
-        } else {
-          script.src = new URL(path, location.href).href;
-          script.defer = true;
-        }
-        doc.head.append(script);
-      }
+    for (const encoded of edition) {
+      const script = doc.createElement('script');
+      script.setAttribute('nonce', nonce);
+      script.textContent = '(()=>{const s=document.createElement("script");' +
+        's.setAttribute("nonce",' + JSON.stringify(nonce) + ');s.dataset.channel=' + JSON.stringify(channel) + ';' +
+        's.textContent=new TextDecoder().decode(Uint8Array.from(atob(' + JSON.stringify(encoded) + '),c=>c.charCodeAt(0)));' +
+        'document.head.append(s);})();';
+      doc.head.append(script);
     }
     return '<!doctype html>\n' + doc.documentElement.outerHTML;
   }
@@ -324,6 +343,7 @@
     finally { button.disabled = !captures.length; }
   });
   async function exportEdition(raw) {
+    const modules = await loadEditionModules();
     const edition = document.createElement('iframe');
     edition.sandbox = 'allow-scripts';
     edition.referrerPolicy = 'no-referrer';
@@ -347,7 +367,7 @@
         };
         addEventListener('message', receive);
         timeout = setTimeout(() => reject(Error('版面导出超时。请确认原课件加载正常后重试。')), 90000);
-        loadFrame(edition, documentSource(raw, channel, true));
+        loadFrame(edition, documentSource(raw, channel, modules));
         document.body.append(edition);
       });
     } finally {
@@ -414,11 +434,7 @@
     const utf8 = fflate.strToU8(raw);
     if (utf8.length > 8 * 1024 * 1024) throw Error('HTML 文件超过 8 MB。可以先把大图片和视频另存后重新导出。');
     const compressed = fflate.gzipSync(utf8, { level: 6 });
-    const chunks = [];
-    for (let start = 0; start < compressed.length; start += 16384) {
-      chunks.push(String.fromCharCode(...compressed.subarray(start, start + 16384)));
-    }
-    const payload = btoa(chunks.join('')).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    const payload = encodeBase64(compressed).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
     if (payload.length > 1800000) throw Error('原网页里的资源太大，超出 WPS 网页控件的长度限制。试着压缩图片后重新导出。');
     const url = global.FeixiangOffline?.player || new URL('./wps-player.html?v=1', location.href).href;
     return url + '#html-v1.' + payload;
@@ -467,9 +483,12 @@
     diagnosis.textContent = '正在读取原课件版面并生成可编辑 PPT…';
     try {
       const url = interactive ? playerUrl(selected) : null;
-      let edition;
+      let edition, editionError = '';
       try { edition = await exportEdition(selected); }
-      catch (error) { if (!interactive) throw error; }
+      catch (error) {
+        if (!interactive) throw error;
+        editionError = error.message;
+      }
       if (source !== selected) return;
       const parts = edition ? finishEdition(edition.bytes, edition.links) : await emptyPresentation();
       if (interactive) {
@@ -480,7 +499,7 @@
       download(fflate.zipSync(parts, { level: 3 }), mime, selectedTitle + (interactive ? ' - WPS 原网页互动.pptx' : ' - 版式可编辑.pptx'));
       diagnosis.textContent = interactive
         ? edition ? '已导出原网页互动页和 ' + edition.pages + ' 页可编辑正文。从第一页用 WPS 联网放映。'
-          : '已导出原网页互动页。你可以在 WPS 里继续添加正文。'
+          : '已导出原网页互动页。' + editionError
         : '已导出 ' + edition.pages + ' 页可编辑正文。';
     } catch (error) { if (source === selected) diagnosis.textContent = error.message; }
     finally { editionRunning = false; buttons.forEach(button => { button.disabled = !source; }); }
