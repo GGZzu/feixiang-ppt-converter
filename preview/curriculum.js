@@ -100,7 +100,7 @@
     const source = typeof payload.source === 'string' && payload.source.length <= 1500000 ? payload.source : '';
     return {
       pages, source, mode: payload.mode === 'light' ? 'light' : 'full', auto: payload.auto !== false,
-      coach: payload.coach === true,
+      coach: payload.coach === true, schulteHint: payload.schulteHint === true,
     };
   }
 

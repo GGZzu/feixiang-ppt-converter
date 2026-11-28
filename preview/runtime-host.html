@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>课件运行环境</title>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline' https: blob:; style-src 'self' 'unsafe-inline' https:; font-src 'self' data: https:; img-src 'self' data: blob: https:; media-src 'self' data: blob: https:; frame-src 'self' blob: https:; worker-src 'self' blob:; connect-src 'self' https:; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <script>
+    if (self.origin === 'null' && parent !== self) {
+      addEventListener('message', function loadClassroom(event) {
+        if (event.source !== parent || event.origin !== location.origin ||
+            event.data?.type !== 'load-classroom-html' || typeof event.data.markup !== 'string') return;
+        removeEventListener('message', loadClassroom);
+        document.open();
+        document.write(event.data.markup);
+        document.close();
+      });
+    }
+  </script>
+</head>
+<body></body>
+</html>

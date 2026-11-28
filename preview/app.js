@@ -65,6 +65,7 @@
   }
 
   function clearLesson() {
+    HTMLClassroom.setSource('');
     lesson = null;
     previewIndex = 0;
     coverVersion++;
@@ -81,7 +82,7 @@
     get('preview-ready').hidden = true;
     get('preview-empty').hidden = false;
     get('download-zone').hidden = get('question-preview').hidden = get('classroom-tools').hidden = true;
-    get('question-preview').open = get('classroom-tools').open = false;
+    get('preview-size-description').textContent = '查看实际放映路线和互动效果。';
     get('export').disabled = true;
     get('export-mode').hidden = true;
     get('export-mode').disabled = true;
@@ -89,16 +90,28 @@
     get('edit-classroom').textContent = '添加课堂页';
     get('save-project').disabled = true;
     get('share-activity').disabled = true;
-    get('export-note').textContent = '';
+    get('export-note').textContent = '下载后请用课堂电脑上的演示软件从第一页试放。';
     showStatus();
+  }
+
+  function needsWideVersion(kind = replica?.kind) {
+    return kind === 'scenario' || kind === 'schulte';
   }
 
   function setReplica(value) {
     replica = value;
+    const schulte = value?.kind === 'schulte';
     get('export-replica').hidden = get('replica-note').hidden = !value;
-    get('export').hidden = value?.kind === 'scenario';
-    get('edit-questions').hidden = value?.kind === 'scenario';
-    get('share-activity').hidden = Boolean(globalThis.FeixiangOffline) || value?.kind === 'scenario';
+    get('export-replica').textContent = schulte ? '下载方格互动 PPT' : '下载宽屏互动 PPT';
+    get('replica-note').textContent = schulte
+      ? '用桌面 WPS 从第一页放映。可在备课工具里添加活动前后的课堂页。'
+      : '用桌面 WPS 或 PowerPoint 从第一页放映，课堂页可直接编辑。';
+    get('export').hidden = needsWideVersion();
+    get('edit-questions').hidden = needsWideVersion();
+    get('share-activity').hidden = Boolean(globalThis.FeixiangOffline) || needsWideVersion();
+    get('schulte-options').hidden = !schulte;
+    get('preview-question').hidden = schulte;
+    for (const id of ['join-ppt', 'print-lesson']) get(id).hidden = schulte;
     get('export').textContent = value ? '下载可编辑版' : '下载互动 PPT';
     get('export').classList.toggle('primary', !value);
     get('export').classList.toggle('secondary', !!value);
@@ -117,6 +130,18 @@
     get('preview-empty').hidden = true;
     preview.hidden = false;
     preview.style.setProperty('--source-canvas', '#' + data.c.canvas);
+    if (replica?.kind === 'schulte') {
+      get('preview-size-description').textContent = '试放时可以点两边的方格，体验点错反馈、结算和重开。';
+      get('lesson-name').textContent = data.brand;
+      const size = Math.sqrt(replica.source.total);
+      get('facts').replaceChildren(...['双人方格', size + '×' + size, '16:9'].map(fact => element('span', fact)));
+      get('preview-question').replaceChildren();
+      renderCompatibility();
+      return;
+    }
+    get('preview-size-description').textContent = replica?.kind === 'scenario'
+      ? '试点第一轮的选项，查看观察反馈。'
+      : '试选第 ' + (previewIndex + 1) + ' 题，查看对应反馈。';
     get('lesson-name').textContent = data.brand;
     const facts = replica?.kind === 'scenario' ? ['双视角选择', '四卡排序', '16:9'] : [data.levelCount + ' 关', data.qs.length + ' 题'];
     if (data.scored && !isLight()) facts.push('累计计分');
@@ -156,6 +181,13 @@
   function renderCompatibility() {
     const detail = get('compatibility');
     const mode = get('mode-note');
+    if (replica?.kind === 'schulte') {
+      detail.replaceChildren(
+        element('p', '保留双人方格、点对变色、点错反馈、独立进度和胜负结算。'),
+        element('p', '三套盘面轮换。网页计时和累计错次留在原网页。', 'muted'),
+      );
+      return;
+    }
     if (replica?.kind === 'scenario') {
       detail.replaceChildren(
         element('p', '保留两个角色的选择、三条刻度动画、四张卡片排序、复盘与重试。'),
@@ -512,7 +544,8 @@
   }
 
   function settingsFromForm() {
-    return { mode: isLight() ? 'light' : 'full', auto: get('use-timing').checked, coach: get('coach').checked };
+    return { mode: isLight() ? 'light' : 'full', auto: get('use-timing').checked, coach: get('coach').checked,
+      ...(replica?.kind === 'schulte' ? { schulteHint: get('schulte-hint').checked } : {}) };
   }
 
   function activeLesson(native = true, manual = false) {
@@ -538,8 +571,15 @@
     refreshTools();
   }
 
-  function loadSource(raw) {
+  function loadSource(raw, originalFile = null) {
+    HTMLClassroom.setSource(raw, originalFile);
     try {
+      const schulte = raw.length <= LessonModel.MAX_SOURCE && SchulteGame.read(raw);
+      if (schulte) {
+        loadLesson(ClassroomProject.normalize(SchulteGame.fallbackLesson(schulte)), { kind: 'schulte', source: schulte },
+          raw, { ...TeacherTools.preferences(), schulteHint: false });
+        return;
+      }
       if (raw.length <= LessonModel.MAX_SOURCE && raw.includes('orderItems') && raw.includes('feedbackMarkup')) {
         const source = ScenarioActivity.read(raw);
         if (source) {
@@ -549,10 +589,13 @@
       }
       const data = ClassroomProject.normalize(LessonModel.readSource(raw));
       const source = LessonReplica.read(raw, data);
-      loadLesson(data, source ? { kind: 'emotion', source } : null, source ? raw : '');
+      loadLesson(data, source ? { kind: 'emotion', source } : null, raw);
     } catch (error) {
       clearLesson();
-      showStatus(error.message, 'error');
+      HTMLClassroom.setSource(raw, originalFile);
+      if (!get('html-actions').hidden) {
+        showStatus('HTML 已载入，可直接运行原课件或导出 WPS 互动 PPT。');
+      } else showStatus(error.message, 'error');
     }
   }
 
@@ -561,11 +604,12 @@
     classroom = Curriculum.normalize(settings.pages);
     replicaRaw = raw;
     setReplica(original);
-    get('settings').hidden = false;
+    get('settings').hidden = original?.kind === 'schulte';
     get('settings').open = false;
     get('timing-box').hidden = !lesson.advanceMs;
     get('use-timing').checked = settings.auto !== false;
     get('coach').checked = settings.coach === true;
+    get('schulte-hint').checked = settings.schulteHint === true;
     get('timing-help').textContent = lesson.advanceMs ? '自动时，反馈显示 ' + lesson.advanceMs / 1000 + ' 秒后继续。取消勾选可留出讨论时间。' : '';
     get('export-mode').querySelector('[value="' + (settings.mode === 'light' ? 'light' : 'full') + '"]').checked = true;
     get('export-mode').hidden = get('export-mode').disabled = !lesson.scored && original?.kind !== 'scenario';
@@ -576,9 +620,10 @@
     get('download-zone').hidden = get('question-preview').hidden = get('classroom-tools').hidden = false;
     prepareCover(lesson.coverUrl);
     renderPreview(lesson);
-    if (original?.kind === 'scenario') {
+    if (needsWideVersion()) {
+      editableAvailable = false;
       get('export-replica').disabled = false;
-      showStatus('已识别双视角活动，包含两轮情境与一次排序。');
+      showStatus(original.kind === 'schulte' ? '已识别双人舒尔特方格。' : '已识别双视角活动，包含两轮情境与一次排序。');
     } else {
       checkPlan();
     }
@@ -596,14 +641,19 @@
       const source = settings.source;
       let original = null;
       if (source) {
-        const scenario = source.includes('orderItems') && source.includes('feedbackMarkup') && ScenarioActivity.read(source);
-        const emotion = !scenario && LessonReplica.read(source, ClassroomProject.normalize(LessonModel.readSource(source)));
-        if (scenario) original = { kind: 'scenario', source: scenario };
-        else if (emotion) original = { kind: 'emotion', source: emotion };
+        const schulte = SchulteGame.read(source);
+        if (schulte) original = { kind: 'schulte', source: schulte };
+        else {
+          const scenario = source.includes('orderItems') && source.includes('feedbackMarkup') && ScenarioActivity.read(source);
+          const emotion = !scenario && LessonReplica.read(source, ClassroomProject.normalize(LessonModel.readSource(source)));
+          if (scenario) original = { kind: 'scenario', source: scenario };
+          else if (emotion) original = { kind: 'emotion', source: emotion };
+        }
       }
       clearLesson();
       get('source').value = '';
       loadLesson(project, original, original ? source : '', settings);
+      if (source) HTMLClassroom.setSource(source);
       if (localItem) {
         libraryId = localItem.id;
         libraryTitle = localItem.title;
@@ -759,7 +809,7 @@
       const raw = await file.text();
       if (version !== sourceVersion) return;
       get('file-info').textContent = Math.max(1, Math.round(file.size / 1024)) + ' KB';
-      loadSource(raw);
+      loadSource(raw, file);
     } catch (error) {
       if (version !== sourceVersion) return;
       get('file-info').textContent = '请选择另一份文件';
@@ -769,7 +819,7 @@
 
   function setBusy(active) {
     for (const id of ['demo', 'source', 'analyze', 'paste-tab', 'file-tab', 'browse', 'cover-file', 'use-timing',
-      'edit-questions', 'new-project', 'open-project', 'open-recent', 'coach', 'save-recent', 'print-lesson']) {
+      'edit-questions', 'new-project', 'open-project', 'open-recent', 'coach', 'save-recent', 'print-lesson', 'schulte-hint']) {
       get(id).disabled = active;
     }
     get('export').disabled = active || !editableAvailable;
@@ -812,21 +862,28 @@
 
   function refreshTools() {
     const available = Boolean(lesson && !exportJob && (replica || editableAvailable));
-    for (const id of ['try-ppt', 'inspect-ppt', 'join-ppt']) get(id).disabled = !available;
+    for (const id of ['try-ppt', 'inspect-ppt']) get(id).disabled = !available;
+    get('join-ppt').disabled = !available || replica?.kind === 'schulte';
     get('use-timing').disabled = Boolean(exportJob || get('coach').checked);
     get('coach-hint').textContent = (replica
       ? '宽屏版改为手动继续。'
       : '') + (replica?.kind === 'scenario' ? '' : '可编辑版的选择题会先停在讨论页，可给提示、重做或直接进小结。');
     for (const id of ['trial-variant', 'inspect-variant', 'join-variant']) {
       const select = get(id);
-      select.options[0].disabled = !editableAvailable || replica?.kind === 'scenario';
+      select.options[0].disabled = !editableAvailable || needsWideVersion();
       select.options[1].disabled = !replica;
+      select.options[1].textContent = replica?.kind === 'schulte' ? '方格互动版' : '宽屏还原版';
       if (select.selectedOptions[0]?.disabled) select.value = replica ? 'wide' : 'native';
     }
   }
 
   function variant() {
     return replica ? 'wide' : 'native';
+  }
+
+  function variantLabel(kind) {
+    if (kind === 'native') return '可编辑版';
+    return replica?.kind === 'schulte' ? '方格互动版' : '宽屏还原版';
   }
 
   async function preparePpt(kind, progress, signal, joining = false) {
@@ -839,14 +896,16 @@
     }
     const original = replica;
     if (!original) throw Error('这份课件没有宽屏还原版。');
-    const key = { lesson, original, classroom, coverVersion, light: isLight(), ms: data.advanceMs };
+    const key = { lesson, original, classroom, coverVersion, light: isLight(), ms: data.advanceMs,
+      hint: get('schulte-hint').checked };
     if (!joining && wideCache && Object.keys(key).every(name => wideCache.key[name] === key[name])) return wideCache.plan;
     const cover = original.kind === 'emotion' ? await pendingOriginalCover : null;
     signal.throwIfAborted();
-    const config = { ...pages, light: key.light };
-    const plan = original.kind === 'scenario'
-      ? await ScenarioActivity.render(original.source, config, progress, signal)
-      : await LessonReplica.render(original.source, data, cover, progress, signal, config);
+    const config = { ...pages, light: key.light, hint: key.hint };
+    let plan;
+    if (original.kind === 'schulte') plan = await SchulteGame.render(original.source, config, progress, signal);
+    else if (original.kind === 'scenario') plan = await ScenarioActivity.render(original.source, config, progress, signal);
+    else plan = await LessonReplica.render(original.source, data, cover, progress, signal, config);
     signal.throwIfAborted();
     if (!joining) wideCache = { key, plan };
     return plan;
@@ -854,7 +913,7 @@
 
   function workerResult(job, kind, input) {
     return new Promise((resolve, reject) => {
-      const url = kind === 'wide' ? './replica-worker.js?v=9' : './export-worker.js?v=9';
+      const url = kind === 'wide' ? './replica-worker.js?v=11' : './export-worker.js?v=9';
       job.worker = globalThis.FeixiangOffline?.worker(kind) ?? new Worker(url);
       job.abort.signal.addEventListener('abort', () => reject(job.abort.signal.reason), { once: true });
       job.worker.onmessage = ({ data: result }) => {
@@ -890,6 +949,9 @@
         const bytes = PptxComposer.merge(join.base, result.bytes, join.entry, join.back, join.position);
         download(bytes, result.mime, join.name, ' - 插入互动.pptx');
         finish(job, '已生成合并课件。放映至第 ' + (join.entry + 1) + ' 页，点「进入互动」。');
+      } else if (input.type === 'schulte') {
+        download(result.bytes, result.mime, title, ' - 方格互动.pptx');
+        finish(job, '方格版已生成。用桌面 WPS 从第一页放映，再点「开始对战」。');
       } else if (kind === 'wide') {
         download(result.bytes, result.mime, title, light ? ' - 16比9轻量讨论版.pptx' : ' - 16比9宽屏互动版.pptx');
         finish(job, '宽屏版已生成。用桌面 WPS 或 PowerPoint 从第一页放映，即可点选答题。');
@@ -923,7 +985,7 @@
         status.textContent = message + ' · ' + value + '%';
       }, controller.signal);
       if (controller.signal.aborted) return;
-      closeTrial = PptxTrial.mount(pages, plan, kind === 'wide' ? '宽屏还原版' : '可编辑版');
+      closeTrial = PptxTrial.mount(pages, plan, variantLabel(kind));
     } catch (error) {
       if (!controller.signal.aborted) {
         status.textContent = error.message;
@@ -966,7 +1028,8 @@
     const button = get('download-checked');
     button.disabled = true;
     rows.replaceChildren();
-    status.textContent = '正在检查 16:9 页面、答题跳转和封面素材…';
+    status.textContent = replica?.kind === 'schulte'
+      ? '正在检查 16:9 画面、数字格和换盘路线…' : '正在检查 16:9 页面、答题跳转和封面素材…';
     const controller = new AbortController();
     checkController = controller;
     try {
@@ -999,7 +1062,11 @@
             })));
         }
       }
-      if (replica?.kind === 'scenario') {
+      if (plan.type === 'schulte') {
+        issues.push(checkRow('位置提示', get('schulte-hint').checked
+          ? '已打开演示提示，下一格会描边。' : '自己找数字。每格在点击之后才变色。', 'ok'));
+        issues.push(checkRow('三套盘面轮换', '点对变色、点错反馈和胜负结算已接入。网页计时和累计错次留在原网页。', 'ok'));
+      } else if (replica?.kind === 'scenario') {
         issues.push(checkRow('排序活动', '原网页的拖动手势改为在 PPT 中依次点选卡片。', 'ok'));
       } else if (kind === 'wide') {
         issues.push(checkRow('情绪强度点选', '保留数字按钮和答题反馈。网页的悬停效果只在网页里显示。', 'ok'));
@@ -1014,7 +1081,7 @@
       }
       const ending = result.canFinish ? '可从开头走到活动收束。' : '从活动开头无法到达收束页。';
       rows.append(checkRow('活动收束', ending, result.canFinish ? 'ok' : 'error'));
-      status.textContent = (kind === 'wide' ? '宽屏还原版' : '可编辑版') + (invalid ? ' · 发现不可用的画面资源或跳转' : ' · 页面和按钮跳转检查通过');
+      status.textContent = variantLabel(kind) + (invalid ? ' · 发现不可用的画面资源或跳转' : ' · 页面和按钮跳转检查通过');
       button.disabled = Boolean(invalid);
       button.onclick = () => {
         get('inspect-dialog').close();
@@ -1097,9 +1164,10 @@
 
   function reflectSettings() {
     if (!lesson) return;
-    TeacherTools.preferences(settingsFromForm());
+    const { mode, auto, coach } = settingsFromForm();
+    TeacherTools.preferences({ mode, auto, coach });
     renderPreview(lesson);
-    if (replica?.kind !== 'scenario') checkPlan();
+    if (!needsWideVersion()) checkPlan();
     refreshTools();
   }
 
@@ -1128,8 +1196,8 @@
     chooseTab('paste');
     get('source').value = SAMPLE;
     loadSource(SAMPLE);
-    get('try-ppt').focus();
   });
+
   get('browse').addEventListener('click', () => get('file').click());
   get('file').addEventListener('change', (event) => {
     const file = event.target.files[0];
@@ -1230,6 +1298,7 @@
   get('export-mode').addEventListener('change', reflectSettings);
   get('use-timing').addEventListener('change', reflectSettings);
   get('coach').addEventListener('change', reflectSettings);
+  get('schulte-hint').addEventListener('change', reflectSettings);
   get('export').addEventListener('click', () => exportPpt('native'));
   get('export-replica').addEventListener('click', () => exportPpt('wide'));
   get('cancel').addEventListener('click', () => {

@@ -9,30 +9,50 @@
   const MAX_SOURCE = 8 * 1024 * 1024;
   const MAX_QUESTIONS = 24;
   const DATA_NAME = /^(?:(?:quiz|game|lesson|challenge)?(?:levels|questions|scenarios|scenes|situations|data|config|bank)|quiz|questionBank|rounds)$/i;
-  const HEADLINE = '这份 HTML 的互动题库未能识别。';
+  const HEADLINE = '这份 HTML 的互动结构暂未识别。';
   const text = (value) => typeof value === 'string' ? value.trim() : '';
   const firstText = (...values) => values.map(text).find(Boolean) || '';
   const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
-  function readLiteral(node, depth = 0) {
+  function readLiteral(node, depth = 0, values = Object.create(null)) {
     if (!node || depth > 16) throw new Error('不是直接写在源码中的数据');
+    const read = child => readLiteral(child, depth + 1, values);
+    if (node.type === 'Identifier' && Object.prototype.hasOwnProperty.call(values, node.name)) return values[node.name];
     if (node.type === 'Literal' && ['string', 'number', 'boolean'].includes(typeof node.value)) return node.value;
     if (node.type === 'Literal' && node.value === null) return null;
-    if (node.type === 'TemplateLiteral' && node.expressions.length === 0) return node.quasis[0].value.cooked;
+    if (node.type === 'TemplateLiteral') {
+      return node.quasis.map((part, index) => part.value.cooked +
+        (index < node.expressions.length ? String(read(node.expressions[index])) : '')).join('');
+    }
     if (node.type === 'UnaryExpression' && node.operator === '-' && typeof node.argument.value === 'number') {
       return -node.argument.value;
     }
-    if (node.type === 'ArrayExpression') return node.elements.map((item) => readLiteral(item, depth + 1));
+    if (node.type === 'ArrayExpression') {
+      return node.elements.flatMap(item => item?.type === 'SpreadElement' ? read(item.argument) : [read(item)]);
+    }
     if (node.type === 'ObjectExpression') {
       const result = Object.create(null);
       for (const property of node.properties) {
-        if (property.type !== 'Property' || property.kind !== 'init' || property.computed || property.method || property.shorthand) {
+        if (property.type === 'SpreadElement') {
+          const spread = read(property.argument);
+          if (!isObject(spread)) throw Error('展开的数据不是对象');
+          Object.assign(result, spread);
+          continue;
+        }
+        if (property.type !== 'Property' || property.kind !== 'init' || property.computed || property.method) {
           throw new Error('题库含有动态数据');
         }
         const key = property.key.name ?? property.key.value;
-        result[key] = readLiteral(property.value, depth + 1);
+        result[key] = read(property.value);
       }
       return result;
+    }
+    if (node.type === 'CallExpression' && node.arguments.length === 1 &&
+        node.callee.type === 'MemberExpression' && !node.callee.computed) {
+      const owner = node.callee.object.name;
+      const method = node.callee.property.name;
+      if (owner === 'JSON' && method === 'parse') return JSON.parse(read(node.arguments[0]));
+      if (owner === 'Object' && method === 'freeze') return read(node.arguments[0]);
     }
     throw new Error('题库含有动态数据');
   }
@@ -54,7 +74,7 @@
       if (statement.type !== 'VariableDeclaration') continue;
       for (const declaration of statement.declarations) {
         if (declaration.id.type !== 'Identifier') continue;
-        try { result[declaration.id.name] = readLiteral(declaration.init); } catch { /* Computed values are not imported. */ }
+        try { result[declaration.id.name] = readLiteral(declaration.init, 0, result); } catch { /* Computed values are not imported. */ }
       }
     }
     return result;
@@ -65,12 +85,14 @@
       try { candidates.push(JSON.parse(code)); } catch { /* Skip invalid JSON. */ }
       return;
     }
-    if (!/\b(?:question|questions|options|choices|levels)\b/i.test(code)) return;
     const ast = parseScript(code);
     if (!ast) return;
+    const values = literalVariables(code);
+    // Imported code stays inert. Variable names need not match our sample.
+    candidates.push(...Object.values(values).filter(value => Array.isArray(value) || isObject(value)));
     function visit(node, depth = 0) {
       if (!node?.type || depth > 80) return;
-      if (node.type === 'VariableDeclarator' && DATA_NAME.test(node.id?.name || '')) {
+      if (node.type === 'VariableDeclarator') {
         add(node.init);
       }
       if (node.type === 'AssignmentExpression' && node.operator === '=') {
@@ -85,7 +107,7 @@
     }
     function add(node) {
       if (!node || !['ArrayExpression', 'ObjectExpression'].includes(node.type)) return;
-      try { candidates.push(readLiteral(node)); } catch { /* Dynamic candidates cannot be read without running the page. */ }
+      try { candidates.push(readLiteral(node, 0, values)); } catch { /* Dynamic candidates cannot be read without running the page. */ }
     }
     visit(ast);
   }
@@ -130,10 +152,14 @@
     const raw = isObject(option) ? option : Object.create(null);
     const feedback = raw.feedback ?? (Array.isArray(question.feedback) ? question.feedback[index] : undefined);
     const details = isObject(feedback) ? feedback : Object.create(null);
-    const correctIndex = question.correctIndex ?? question.answerIndex;
+    const expected = question.answer ?? question.correctAnswer;
+    const correctIndex = question.correctIndex ?? question.answerIndex ??
+      (Number.isInteger(expected) ? expected : undefined);
     const correctFlag = raw.rational ?? raw.isCorrect ?? raw.correct ?? details.correct;
     const correct = typeof correctFlag === 'boolean' ? correctFlag
-      : Number.isInteger(correctIndex) ? index === correctIndex : null;
+      : Number.isInteger(correctIndex) ? index === correctIndex
+      : typeof expected === 'string' ? [firstText(option, raw.text, raw.label, raw.title, raw.answer),
+        String.fromCharCode(65 + index)].includes(expected.trim()) : null;
     const declaredScore = raw.points ?? raw.score ?? details.points ?? details.score;
     const points = declaredScore ?? (Number.isInteger(question.points) && correct !== null
       ? (correct ? question.points : 0) : null);
@@ -156,7 +182,7 @@
       const emotion = question.emotion ?? question.intensity;
       const rating = Number.isInteger(emotion) && emotion >= 1 && emotion <= 10;
       return {
-        title: firstText(question.title, question.question, question.prompt, question.name),
+        title: firstText(question.title, question.question, question.prompt, question.name, question.text, question.stem),
         copy: firstText(question.copy, question.scenario, question.description, question.context),
         level: level.name + (level.tag ? ' · ' + level.tag : ''),
         progress: (index + 1) + ' / ' + level.questions.length,
@@ -184,9 +210,6 @@
     const countsCorrect = options.every((option) => option.correct !== null);
     if (scored && options.some((option) => option.points === null)) {
       throw Error('源码只为部分选项写明了分值，无法按原规则累计。');
-    }
-    if (options.some((option) => !option.result && !option.tip && option.correct === null && option.points === null)) {
-      throw Error('有选项缺少可直接读取的反馈、分值或正误结果。');
     }
     const c = { ...DEFAULT_COLORS };
     for (const key of Object.keys(c)) {
@@ -234,13 +257,33 @@
     if (!scripts.length && !fragment.querySelector('body, main, div, head')) {
       collectCandidates(raw, 'text/javascript', candidates);
     }
+    const markupQuestions = Array.from(fragment.querySelectorAll('fieldset, [data-question], .quiz-question')).map(section => {
+      const labels = Array.from(section.querySelectorAll('label, [data-option]'));
+      return {
+        question: insideText(section, 'legend, h2, h3, .question-title'),
+        options: labels.map(label => {
+          const flag = label.getAttribute('data-correct') ?? label.querySelector('input')?.getAttribute('data-correct');
+          return { text: label.textContent.trim(), correct: flag === 'true' ? true : flag === 'false' ? false : undefined,
+            feedback: label.getAttribute('data-feedback') || '' };
+        })
+      };
+    }).filter(question => question.question && question.options.length >= 2);
+    if (markupQuestions.length) candidates.push(markupQuestions);
     let issue;
-    const banks = candidates.map(unpack).filter(Boolean)
+    // Common wrappers such as { payload: { quiz: [...] } } also occur in custom HTML.
+    const nested = [];
+    function collect(value, depth = 0) {
+      if (depth > 5 || nested.length >= 500 || !value || typeof value !== 'object') return;
+      nested.push(value);
+      if (!Array.isArray(value)) Object.values(value).forEach(child => collect(child, depth + 1));
+    }
+    candidates.forEach(value => collect(value));
+    const banks = nested.map(unpack).filter(Boolean)
       .sort((a, b) => b.levels.length - a.levels.length);
     for (const bank of banks) {
       try { return normalize(bank, fragment, raw); } catch (error) { issue ??= error; }
     }
-    throw issue ?? Error(HEADLINE + '目前支持源码中写明题目和选项的闯关或选择题。请检查是否复制了完整源码。');
+    throw issue ?? Error(HEADLINE + '可转换的结构包括选择题、情绪闯关和兼容的双人方格。');
   }
 
   global.LessonModel = { readSource, literalVariables, MAX_SOURCE };

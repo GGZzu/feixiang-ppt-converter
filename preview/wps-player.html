@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="referrer" content="no-referrer">
+  <title>课件互动</title>
+  <style>
+    html, body, iframe { width: 100%; height: 100%; margin: 0; border: 0; }
+    body { background: #f7f3e9; font: 18px/1.6 system-ui, sans-serif; color: #252923; }
+    #status { padding: 20px; margin: 0; }
+    iframe { display: block; }
+    iframe[hidden] { display: none; }
+  </style>
+  <script defer src="../fflate.js"></script>
+  <script defer src="./svg-paint.js?v=3"></script>
+  <script defer src="./wps-player.js?v=3"></script>
+</head>
+<body>
+  <p id="status" role="status">正在载入课件…</p>
+  <iframe id="lesson" title="原课件" sandbox="allow-scripts allow-modals allow-downloads allow-popups"
+    referrerpolicy="no-referrer" allowfullscreen hidden></iframe>
+</body>
+</html>

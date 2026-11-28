@@ -1,6 +1,6 @@
 'use strict';
 
-importScripts('../pptxgen.bundle.js', './curriculum.js?v=8');
+importScripts('../pptxgen.bundle.js', './curriculum.js?v=10', './schulte-pptx.js?v=10');
 
 const HEADER = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
 const OFFICE = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
@@ -129,10 +129,20 @@ async function exportReplica(data, report) {
     '" name="' + name + '"/><p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr/></p:nvPicPr>' +
     '<p:blipFill><a:blip r:embed="' + relation + '"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>' +
     tags('p:spPr', xfrm(bounds) + rect) + '</p:pic>';
-  const clickable = (id, relation, bounds) => '<p:sp><p:nvSpPr><p:cNvPr id="' + id + '" name="' +
-    escapeXml(bounds.name) + '"><a:hlinkClick r:id="' + relation + '" action="ppaction://hlinksldjump"/>' +
-    '</p:cNvPr><p:cNvSpPr/><p:nvPr/></p:nvSpPr>' + tags('p:spPr', xfrm(bounds) + rect +
-      '<a:solidFill><a:srgbClr val="FFFFFF"><a:alpha val="0"/></a:srgbClr></a:solidFill><a:ln><a:noFill/></a:ln>') + '</p:sp>';
+  const fill = (color, opacity) => '<a:solidFill><a:srgbClr val="' + color + '"><a:alpha val="' + opacity + '"/>' +
+    '</a:srgbClr></a:solidFill>';
+  const shape = (id, bounds, name, interaction, paint, text = '') => '<p:sp><p:nvSpPr><p:cNvPr id="' +
+    id + '" name="' + escapeXml(name) + '">' + interaction + '</p:cNvPr><p:cNvSpPr' +
+    (text ? ' txBox="1"' : '') + '/><p:nvPr/></p:nvSpPr>' +
+    tags('p:spPr', xfrm(bounds) + rect + paint + '<a:ln><a:noFill/></a:ln>') + text + '</p:sp>';
+  function label(bounds, value) {
+    const color = /^[\da-f]{6}$/i.test(bounds.color) ? bounds.color : '16324F';
+    const size = Math.round(bounds.size * 960 / width * 100);
+    return '<p:txBody><a:bodyPr lIns="0" rIns="0" bIns="0" tIns="0" anchor="ctr" wrap="none"><a:noAutofit/>' +
+      '</a:bodyPr><a:lstStyle/><a:p><a:pPr algn="ctr"/><a:r><a:rPr lang="zh-CN" sz="' + size + '" b="1">' +
+      fill(color, 100000) + '<a:latin typeface="Microsoft YaHei"/><a:ea typeface="Microsoft YaHei"/></a:rPr>' +
+      tags('a:t', escapeXml(value)) + '</a:r></a:p></p:txBody>';
+  }
   const ids = [];
   const pRels = [];
   const overrides = [];
@@ -162,25 +172,53 @@ async function exportReplica(data, report) {
     }
     const rels = [rel('rId1', 'slideLayout', '../slideLayouts/slideLayout1.xml')];
     const body = [];
-    for (const [i, layer] of slide.layers.entries()) {
+    let shapeId = 1;
+    function addPicture(layer) {
       const rid = 'rId' + (rels.length + 1);
       rels.push(rel(rid, 'image', '../media/frame-' + layer.image + '.png'));
-      body.push(picture(i + 2, rid, layer, escapeXml(layer.label || '原课件画面')));
+      body.push(picture(++shapeId, rid, layer, escapeXml(layer.label || '原课件画面')));
+      return shapeId;
     }
     const links = new Map();
-    for (const [i, hit] of slide.hits.entries()) {
+    function addLink(hit) {
       if (!Number.isInteger(hit.target) || hit.target < 1 || hit.target > slides.length) throw Error('有一个按钮没有可放映的目标页。');
-      if (!links.has(hit.target)) {
-        const rid = 'rId' + (rels.length + 1);
-        rels.push(rel(rid, 'slide', 'slide' + hit.target + '.xml'));
-        links.set(hit.target, rid);
+      let click;
+      if (hit.action === 'next') {
+        if (hit.target !== number + 1) throw Error('方格开局按钮的目标页必须相邻。');
+        click = '<a:hlinkClick action="ppaction://hlinkshowjump?jump=nextslide"/>';
+      } else {
+        if (!links.has(hit.target)) {
+          const rid = 'rId' + (rels.length + 1);
+          rels.push(rel(rid, 'slide', 'slide' + hit.target + '.xml'));
+          links.set(hit.target, rid);
+        }
+        click = '<a:hlinkClick r:id="' + links.get(hit.target) + '" action="ppaction://hlinksldjump"/>';
       }
-      body.push(clickable(i + 2 + slide.layers.length, links.get(hit.target), hit));
+      body.push(shape(++shapeId, hit, hit.name, click, fill('FFFFFF', slide.game ? 1000 : 0)));
+      return shapeId;
     }
-    const toast = slide.layers.findIndex(layer => layer.effect === 'toast');
+    function addBox(bounds, name, color = 'FFFFFF', opacity = 1000) {
+      body.push(shape(++shapeId, bounds, name, '', fill(color, opacity)));
+      return shapeId;
+    }
+    function addText(bounds, value, name) {
+      body.push(shape(++shapeId, bounds, name, '', '<a:noFill/>',
+        label(bounds, value)));
+      return shapeId;
+    }
+    slide.layers.forEach(addPicture);
+    let animations;
+    if (slide.game) {
+      animations = SchultePptx.draw(slide, { x: 0, y: 0, w: width, h: height }, {
+        image: addPicture, link: addLink, box: addBox, text: addText,
+      });
+    } else {
+      slide.hits.forEach(addLink);
+      const toast = slide.layers.findIndex(layer => layer.effect === 'toast');
+      animations = toast >= 0 ? timing(toast + 2, hideMs, height) : entranceTiming(slide.layers);
+    }
     const delay = slide.auto ? ' advTm="' + advanceMs + '"' : '';
-    const transition = '<p:transition advClick="0"' + delay + '/>' +
-      (toast >= 0 ? timing(toast + 2, hideMs, height) : entranceTiming(slide.layers));
+    const transition = '<p:transition advClick="0"' + delay + '/>' + animations;
     zip.file('ppt/' + target, slideTemplate.replace(/<p:cSld name="[^"]*"/, '<p:cSld name="' + name + '"')
       .replace('</p:spTree>', body.join('') + '</p:spTree>')
       .replace('</p:sld>', transition + '</p:sld>'));

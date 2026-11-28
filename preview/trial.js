@@ -55,7 +55,17 @@
           draw: (ppt, canvas) => Curriculum.drawTeaching(ppt, canvas, slide.teaching, plan.colors),
         }) };
       }
-      return { kind: slide.kind, name: slide.name, layers: slide.layers.map(area), hits: slide.hits.map(area),
+      const game = slide.game && {
+        results: slide.game.results.map(area),
+        boards: slide.game.boards.map(side => ({
+          target: { ...area(side.target), size: side.target.size * my },
+          count: { ...area(side.count), size: side.count.size * my },
+          cells: side.cells.map(cell => ({
+            ...area(cell), done: area(cell.done), wrong: area(cell.wrong), current: cell.current && area(cell.current),
+          })),
+        })),
+      };
+      return { kind: slide.kind, name: slide.name, layers: slide.layers.map(area), hits: slide.hits.map(area), game,
         ms: slide.auto ? plan.advanceMs : 0, hideMs: plan.hideMs };
     });
   }
@@ -119,11 +129,25 @@
     for (const [index, page] of pages.entries()) {
       const links = page.drawNative ? page.drawNative().links : page.hits;
       linkCount += links.length;
-      const media = page.layers ?? [];
+      const media = [...(page.layers ?? [])];
+      let invalidGame = false;
+      if (page.game) {
+        const { boards, results } = page.game;
+        media.push(...results);
+        invalidGame = results.length !== 2 || boards.length !== 2 ||
+          boards[0]?.cells.length !== boards[1]?.cells.length ||
+          boards.some(board => ![16, 25, 36].includes(board.cells.length) ||
+            board.cells.some(({ number, done, wrong }, i) => number !== i + 1 || !done || !wrong)) ||
+          !links.some(link => link.action === 'replay');
+        for (const { cells } of boards) {
+          for (const cell of cells) media.push(...[cell.done, cell.wrong, cell.current].filter(Boolean));
+        }
+      }
       mediaCount += media.length;
       if (links.some(link => !Number.isInteger(link.target) || link.target < 1 || link.target > pages.length) ||
+          links.some(link => link.action === 'next' && link.target !== index + 2) ||
           media.some(layer => !Number.isInteger(layer.image) || layer.image < 1 || layer.image > imageCount) ||
-          (page.ms && index + 1 === pages.length)) broken.push(index + 1);
+          invalidGame || (page.ms && index + 1 === pages.length)) broken.push(index + 1);
       routes.push(links.map(link => link.target - 1));
       if (page.ms) routes[index].push(index + 1);
     }
@@ -133,8 +157,78 @@
     }
     const afterClassroom = pages.at(-1).kind === 'teaching';
     const canFinish = afterClassroom ? reached.has(pages.length - 1)
-      : [...reached].some(index => ['end', 'wrap', 'done'].includes(pages[index].kind));
+      : [...reached].some(index => pages[index].game || ['end', 'wrap', 'done'].includes(pages[index].kind));
     return { pageCount: pages.length, linkCount, mediaCount, broken, canFinish };
+  }
+
+  function playRound(art, page, placeImage, addHit, status) {
+    const pending = new Map();
+    const playButtons = [];
+    const end = page.hits.filter(hit => hit.action === 'replay' || hit.action === 'continue');
+    let concluded = false;
+    function counter(metric) {
+      const item = label('div', '');
+      item.className = 'trial-duel-count';
+      item.style.fontSize = metric.size + 'px';
+      item.style.color = colors(metric.color);
+      rectangle(item, metric);
+      art.append(item);
+      return item;
+    }
+    const sides = page.game.boards.map(board => ({
+      next: 1, status: counter(board.target), progress: counter(board.count), outline: null,
+    }));
+    function advanceLabel(board, side) {
+      const state = sides[side];
+      const current = board.cells[state.next - 1];
+      state.status.textContent = current ? String(state.next) : '完成';
+      state.progress.textContent = state.next - 1;
+      state.outline?.remove();
+      state.outline = current?.current ? placeImage(current.current) : null;
+    }
+    function wrong(cell) {
+      if (pending.has(cell)) return;
+      const error = placeImage({ ...cell.wrong, effect: 'shake' });
+      pending.set(cell, setTimeout(() => {
+        error.remove();
+        pending.delete(cell);
+      }, 370));
+    }
+    function finish(side) {
+      concluded = true;
+      playButtons.forEach(button => { button.disabled = true; });
+      const shade = label('div', '');
+      shade.className = 'trial-duel-shade';
+      art.append(shade);
+      placeImage({ ...page.game.results[side], effect: 'fade' });
+      for (const hit of end) addHit(hit, 1);
+      status.textContent = '方格互动 · 玩家 ' + (side + 1) + ' 获胜';
+    }
+    for (const [side, board] of page.game.boards.entries()) {
+      const visualOrder = [...board.cells].sort((a, b) => a.y - b.y || a.x - b.x);
+      for (const cell of visualOrder) {
+        const hit = { ...cell, name: '玩家 ' + (side + 1) + ' · 数字 ' + cell.number };
+        const button = addHit(hit, 1, () => {
+          if (concluded) return;
+          const state = sides[side];
+          if (cell.number !== state.next) {
+            wrong(cell);
+            status.textContent = '玩家 ' + (side + 1) + ' 点错了，请找数字 ' + state.next;
+            return;
+          }
+          button.disabled = true;
+          placeImage({ ...cell.done, effect: 'fade' });
+          state.next++;
+          advanceLabel(board, side);
+          if (state.next > board.cells.length) finish(side);
+          else status.textContent = '玩家 ' + (side + 1) + ' 已找到 ' + (state.next - 1) + ' 个数字';
+        });
+        playButtons.push(button);
+      }
+      advanceLabel(board, side);
+    }
+    for (const hit of page.hits.filter(hit => !end.includes(hit))) playButtons.push(addHit(hit, 1));
+    return () => { for (const timer of pending.values()) clearTimeout(timer); };
   }
 
   function mount(pages, plan, heading) {
@@ -148,23 +242,43 @@
     let index = 0;
     let timer;
     let effectTimer;
+    let disposeRound;
     let art;
     const observer = new ResizeObserver(() => drawSize());
     function drawSize() {
       if (art) art.style.transform = 'scale(' + frame.clientWidth / WIDTH + ')';
     }
-    function addHit(item, scale) {
+    function addHit(item, scale, onClick) {
       const hit = label('button', '');
       hit.type = 'button';
       hit.className = 'trial-hit';
       hit.setAttribute('aria-label', item.name || '继续');
       rectangle(hit, item, scale);
-      hit.addEventListener('click', event => move(item.target - 1, event.detail === 0));
+      hit.addEventListener('click', event => {
+        if (onClick) onClick();
+        else move(item.target - 1, event.detail === 0);
+      });
       art.append(hit);
+      return hit;
+    }
+    function placeImage(item) {
+      if (!urls.has(item.image)) {
+        urls.set(item.image, URL.createObjectURL(new Blob([plan.media[item.image - 1]], { type: 'image/png' })));
+      }
+      const img = label('img', '');
+      img.alt = '';
+      img.className = 'slide-media' + (item.effect === 'wipe' ? ' trial-wipe' : item.effect === 'shake'
+        ? ' trial-shake' : item.effect === 'fade' || item.effect === 'toast' ? ' trial-fade' : '');
+      img.src = urls.get(item.image);
+      rectangle(img, item);
+      art.append(img);
+      return img;
     }
     function render(focus = false) {
       clearTimeout(timer);
       clearTimeout(effectTimer);
+      disposeRound?.();
+      disposeRound = null;
       const page = pages[index];
       art = label('div', '');
       art.className = 'trial-art' + (page.kind === 'feedback' ? ' trial-fade' : '');
@@ -177,19 +291,11 @@
         for (const hit of appearance.links) addHit(hit, SCALE);
       } else {
         for (const item of page.layers) {
-          if (!urls.has(item.image)) {
-            urls.set(item.image, URL.createObjectURL(new Blob([plan.media[item.image - 1]], { type: 'image/png' })));
-          }
-          const img = label('img', '');
-          img.alt = '';
-          img.className = 'slide-media' + (item.effect === 'wipe' ? ' trial-wipe' :
-            item.effect === 'fade' || item.effect === 'toast' ? ' trial-fade' : '');
-          img.src = urls.get(item.image);
-          rectangle(img, item);
-          art.append(img);
+          const img = placeImage(item);
           if (page.hideMs && item.effect === 'toast') effectTimer = setTimeout(() => { img.hidden = true; }, page.hideMs);
         }
-        for (const hit of page.hits) addHit(hit, 1);
+        if (page.game) disposeRound = playRound(art, page, placeImage, addHit, status);
+        else for (const hit of page.hits) addHit(hit, 1);
       }
       back.disabled = !history.length;
       stages.value = [...stages.options].findLast(option => option.textContent === page.name)?.value ?? '0';
@@ -229,6 +335,7 @@
     return () => {
       clearTimeout(timer);
       clearTimeout(effectTimer);
+      disposeRound?.();
       observer.disconnect();
       for (const url of urls.values()) URL.revokeObjectURL(url);
       frame.replaceChildren();

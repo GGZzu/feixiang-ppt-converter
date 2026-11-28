@@ -314,5 +314,94 @@
     return fflate.zipSync(Object.fromEntries(files), { level: 4 });
   }
 
-  global.PptxComposer = { open, merge };
+  function addWebSlide(parts, { url, thumbnail, workbook, keepBody = true }) {
+    const info = slidesOf(parts);
+    const firstSlide = info.slides[0].path;
+    const layout = elements(readRels(parts, firstSlide), RELS, 'Relationship')
+      .find(link => link.getAttribute('Type') === R + '/slideLayout');
+    if (!layout) throw Error('PPTX 缺少幻灯片版式。');
+    const layoutPath = resolve(firstSlide, layout.getAttribute('Target'));
+    const slide = keepBody ? 'ppt/slides/slide' + (info.slides.length + 1) + '.xml' : firstSlide;
+    const extension = 'ppt/webExtensions/webExtension1.xml';
+    const picture = 'ppt/media/wpsLesson.png';
+    const data = 'ppt/embeddings/wpsLesson.xlsx';
+    if ((keepBody && Object.hasOwn(parts, slide)) || [extension, picture, data].some(part => Object.hasOwn(parts, part))) {
+      throw Error('该课件已有网页互动页。');
+    }
+    const namespace = 'http://www.wps.cn/officeDocument/2018/webExtension';
+    const shapeRef = '<wpswe:webExtensionRef xmlns:wpswe="' + namespace + '" r:id="rId2"/>';
+    const boxWidth = Math.round(info.width * 0.924);
+    const boxHeight = Math.round(info.height * 0.924);
+    const offset = Math.round((info.width - boxWidth) / 2);
+    const slideDoc = parse(`
+      <p:sld xmlns:p="${P}" xmlns:a="${A}" xmlns:r="${R}" showMasterSp="0">
+        <p:cSld name="原课件互动"><p:bg><p:bgPr><a:solidFill><a:srgbClr val="F7F3E9"/></a:solidFill></p:bgPr></p:bg>
+          <p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>
+            <p:pic><p:nvPicPr><p:cNvPr id="2" name="原 HTML 互动"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>
+              <p:blipFill><a:blip r:embed="rId3"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>
+              <p:spPr><a:xfrm><a:off x="${offset}" y="0"/><a:ext cx="${boxWidth}" cy="${boxHeight}"/></a:xfrm>
+                <a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:extLst>
+                  <a:ext uri="{8CAD56D8-0F58-4FB8-B24C-77498146470C}">${shapeRef}</a:ext>${shapeRef}
+                </a:extLst>
+              </p:spPr>
+            </p:pic>
+          </p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr><p:transition advClick="0"/>
+      </p:sld>`);
+    const slideRels = parse(`<Relationships xmlns="${RELS}"/>`);
+    const relation = (doc, id, type, from, to, external = false) => add(doc.documentElement, RELS, 'Relationship', {
+      Id: id, Type: type, Target: relative(from, to), ...(external ? { TargetMode: 'External' } : {})
+    });
+    relation(slideRels, 'rId1', namespace, slide, extension);
+    relation(slideRels, 'rId2', namespace, slide, extension, true);
+    relation(slideRels, 'rId3', R + '/image', slide, picture);
+    relation(slideRels, 'rId4', R + '/slideLayout', slide, layoutPath);
+    if (keepBody) {
+      appendButton(slideDoc, 'rId5', info.width, info.height, 'bottom-right');
+      const properties = elements(slideDoc, P, 'cNvPr').at(-1);
+      properties.setAttribute('name', '进入可编辑课件');
+      const button = properties.parentElement.parentElement;
+      first(button, A, 't').textContent = '进入可编辑课件';
+      const rect = first(button, A, 'xfrm');
+      first(rect, A, 'off').setAttribute('y', Math.round(info.height * 0.937));
+      first(rect, A, 'ext').setAttribute('cy', Math.round(info.height * 0.049));
+      relation(slideRels, 'rId5', R + '/slide', slide, firstSlide);
+      const id = attach(info.rels, 'slide', PRES, slide);
+      const order = add(info.list, P, 'p:sldId', { id: 1 + Math.max(...info.slides.map(item => item.id)) });
+      order.setAttributeNS(R, 'r:id', id);
+      info.list.prepend(order);
+      writeXml(parts, PRES, info.doc);
+      writeXml(parts, relPath(PRES), info.rels);
+    }
+    writeXml(parts, slide, slideDoc);
+    writeXml(parts, relPath(slide), slideRels);
+    const web = parse(`<wpswe:webExtension xmlns:wpswe="${namespace}" xmlns:webet="https://web.wps.cn/et/2018/main"
+      xmlns:r="${R}" webet:type="Normal" type="0" webet:id=""><wpswe:extSource id="webshape" version="1.0"/>
+      <wpswe:properties/><wpswe:watchingCache><wpswe:linkPath/></wpswe:watchingCache>
+      <wpswe:snapshot r:embed="rId2"/><wpswe:externalData r:id="rId1"/><wpswe:url/>
+      <wpswe:constantSnapshot>false</wpswe:constantSnapshot></wpswe:webExtension>`);
+    first(web, namespace, 'url').textContent = url;
+    const webRels = parse(`<Relationships xmlns="${RELS}"/>`);
+    relation(webRels, 'rId1', R + '/package', extension, data);
+    relation(webRels, 'rId2', R + '/image', extension, picture);
+    writeXml(parts, extension, web);
+    writeXml(parts, relPath(extension), webRels);
+    parts[picture] = thumbnail;
+    parts[data] = workbook;
+
+    const types = readXml(parts, MANIFEST);
+    const override = (part, contentType) => add(types.documentElement, TYPES, 'Override', { PartName: '/' + part, ContentType: contentType });
+    if (keepBody) override(slide, 'application/vnd.openxmlformats-officedocument.presentationml.slide+xml');
+    override(extension, 'application/vnd.wps-officedocument.webExtension+xml');
+    override(picture, 'image/png');
+    override(data, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    writeXml(parts, MANIFEST, types);
+    if (keepBody && Object.hasOwn(parts, 'docProps/app.xml')) {
+      const metadata = readXml(parts, 'docProps/app.xml');
+      const count = first(metadata, metadata.documentElement.namespaceURI, 'Slides');
+      if (count) count.textContent = info.slides.length + 1;
+      writeXml(parts, 'docProps/app.xml', metadata);
+    }
+  }
+
+  global.PptxComposer = { open, merge, addWebSlide };
 })(globalThis);
