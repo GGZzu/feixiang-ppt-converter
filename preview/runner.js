@@ -1,12 +1,18 @@
 (function (global) {
   'use strict';
   const nonce = 'fxClassroom2026';
+  const localWps = Boolean(global.FeixiangOffline?.localWps);
+  const localPlayer = 'http://127.0.0.1:62316/preview/wps-player.html?v=1';
   const mime = 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
   const width = 1440, height = 810;
   const get = id => document.getElementById(id);
   let source = '', title = '', originalFile = null, frame = null, token = '', pending = null;
   let captures = [], runtimePromise = null, runIssues = [], editionRunning = false, editionModules = null;
   const dialog = get('html-classroom');
+  const offlineButton = get('html-offline-bundle');
+  const exportButtons = [get('html-content-export'), get('html-wps-export'), offlineButton];
+  if (localWps) get('html-wps-export').textContent = '导出离线 WPS 互动 PPT';
+  offlineButton.hidden = Boolean(global.FeixiangOffline) || !/^https?:$/.test(location.protocol);
 
   function download(bytes, mime, name) {
     const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
@@ -139,14 +145,14 @@
     return btoa(chunks.join(''));
   }
 
-  async function fetchModule(path) {
+  async function fetchModule(path, message = '正文导出组件加载失败。请刷新网页再试，也可以使用单文件转换器。') {
     for (const timeout of [32000, 42000]) {
       try {
         const response = await fetch(path, { signal: AbortSignal.timeout(timeout) });
         if (response.ok) return new Uint8Array(await response.arrayBuffer());
       } catch { /* Retry a slow transfer once. */ }
     }
-    throw Error('正文导出组件加载失败。请刷新网页再试，也可以使用单文件转换器。');
+    throw Error(message);
   }
 
   async function loadEditionModules() {
@@ -230,8 +236,7 @@
     source = '';
     originalFile = null;
     get('html-capture-export').disabled = true;
-    get('html-content-export').disabled = true;
-    get('html-wps-export').disabled = true;
+    exportButtons.forEach(button => { button.disabled = true; });
     get('html-actions').hidden = true;
     if (typeof raw !== 'string' || raw.length > 8 * 1024 * 1024 ||
         !/<(?:!doctype|html|head|body|main|section|div|h[1-6]|p|article|canvas|script)\b/i.test(raw)) return;
@@ -241,9 +246,12 @@
     const doc = new DOMParser().parseFromString(source, 'text/html');
     title = doc.querySelector('title, h1')?.textContent.trim().slice(0, 100) || 'HTML 课堂活动';
     captures = [];
-    get('html-content-export').disabled = editionRunning;
-    get('html-wps-export').disabled = editionRunning;
-    get('html-diagnosis').textContent = '用 Windows 桌面版 WPS 联网放映。互动页保留原网页，正文可改字和加页。';
+    exportButtons.forEach(button => { button.disabled = editionRunning; });
+    get('html-diagnosis').textContent = localWps
+      ? '导出后把 PPTX 拖到「开始上课」图标上。正文可在 WPS 里改字和加页。'
+      : offlineButton.hidden
+        ? '用 Windows 桌面版 WPS 联网放映。互动页保留原网页，正文可改字和加页。'
+        : '互动页保留原网页，正文可改字和加页。教室没网时可打包离线课件。';
     get('html-actions').hidden = false;
   }
 
@@ -430,13 +438,14 @@
     return parts;
   }
 
-  function playerUrl(raw) {
+  function playerUrl(raw, offlineBundle) {
     const utf8 = fflate.strToU8(raw);
     if (utf8.length > 8 * 1024 * 1024) throw Error('HTML 文件超过 8 MB。可以先把大图片和视频另存后重新导出。');
     const compressed = fflate.gzipSync(utf8, { level: 6 });
     const payload = encodeBase64(compressed).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
     if (payload.length > 1800000) throw Error('原网页里的资源太大，超出 WPS 网页控件的长度限制。试着压缩图片后重新导出。');
-    const url = global.FeixiangOffline?.player || new URL('./wps-player.html?v=1', location.href).href;
+    const url = offlineBundle ? localPlayer :
+      global.FeixiangOffline?.player || new URL('./wps-player.html?v=1', location.href).href;
     return url + '#html-v1.' + payload;
   }
 
@@ -473,16 +482,36 @@
     return fflate.unzipSync(new Uint8Array(await HTMLContent.browserPackage(ppt)));
   }
 
-  async function exportOriginalPpt(interactive) {
+  async function packOfflineLesson(deck, name) {
+    const error = '离线打包组件加载失败。请刷新网页再试。';
+    const [launcher, license] = await Promise.all([
+      fetchModule('./wps-offline-launcher.exe?v=1', error),
+      fetchModule('../LICENSE-fflate.txt', error)
+    ]);
+    if (launcher[0] !== 0x4d || launcher[1] !== 0x5a) throw Error(error);
+    const instructions = [
+      '解压 ZIP，把所有文件放在同一个文件夹。',
+      '双击「开始上课.exe」打开课件。在 Windows 桌面版 WPS 中按 F5 放映。',
+      '如果 WPS 提示确认网页，请核对地址为本机 127.0.0.1:62316 后确认。',
+      '正文可在 WPS 中编辑和加页。课件自己引用的外部资源仍需联网。'
+    ].join('\r\n\r\n');
+    return fflate.zipSync({
+      [name + ' - WPS 离线互动.pptx']: deck,
+      '开始上课.exe': launcher,
+      '使用说明.txt': fflate.strToU8('\ufeff' + instructions + '\r\n'),
+      'LICENSE-fflate.txt': license
+    }, { level: 3 });
+  }
+
+  async function exportOriginalPpt(interactive, offlineBundle = false) {
     if (!source || editionRunning) return;
     const selected = source, selectedTitle = title;
     const diagnosis = get('html-diagnosis');
-    const buttons = [get('html-content-export'), get('html-wps-export')];
-    buttons.forEach(button => { button.disabled = true; });
+    exportButtons.forEach(button => { button.disabled = true; });
     editionRunning = true;
     diagnosis.textContent = '正在读取原课件版面并生成可编辑 PPT…';
     try {
-      const url = interactive ? playerUrl(selected) : null;
+      const url = interactive ? playerUrl(selected, offlineBundle) : null;
       let edition, editionError = '';
       try { edition = await exportEdition(selected); }
       catch (error) {
@@ -496,17 +525,31 @@
         PptxComposer.addWebSlide(parts, { url, thumbnail, workbook, keepBody: Boolean(edition) });
       }
       if (source !== selected) return;
-      download(fflate.zipSync(parts, { level: 3 }), mime, selectedTitle + (interactive ? ' - WPS 原网页互动.pptx' : ' - 版式可编辑.pptx'));
+      const deck = fflate.zipSync(parts, { level: 3 });
+      if (offlineBundle) {
+        const name = selectedTitle.replace(/[<>:"/\\|?*\x00-\x1f.]+/g, ' ').slice(0, 64).trim() || '课堂活动';
+        diagnosis.textContent = '正在打包课件和离线播放器…';
+        const bundle = await packOfflineLesson(deck, name);
+        if (source !== selected) return;
+        download(bundle, 'application/zip', name + ' - WPS 离线课件.zip');
+        diagnosis.textContent = '已打包。解压后双击「开始上课.exe」，在 Windows 桌面版 WPS 按 F5。' +
+          (edition ? '包内含原网页互动和 ' + edition.pages + ' 页可编辑正文。' : editionError);
+        return;
+      }
+      const suffix = !interactive ? ' - 版式可编辑.pptx' : localWps ? ' - WPS 离线互动.pptx' : ' - WPS 原网页互动.pptx';
+      download(deck, mime, selectedTitle + suffix);
       diagnosis.textContent = interactive
-        ? edition ? '已导出原网页互动页和 ' + edition.pages + ' 页可编辑正文。从第一页用 WPS 联网放映。'
+        ? edition ? '已导出原网页互动页和 ' + edition.pages + ' 页可编辑正文。' +
+          (localWps ? '把 PPTX 拖到「开始上课」图标，再从第一页放映。' : '从第一页用 WPS 联网放映。')
           : '已导出原网页互动页。' + editionError
         : '已导出 ' + edition.pages + ' 页可编辑正文。';
     } catch (error) { if (source === selected) diagnosis.textContent = error.message; }
-    finally { editionRunning = false; buttons.forEach(button => { button.disabled = !source; }); }
+    finally { editionRunning = false; exportButtons.forEach(button => { button.disabled = !source; }); }
   }
 
   get('html-content-export').addEventListener('click', () => exportOriginalPpt(false));
   get('html-wps-export').addEventListener('click', () => exportOriginalPpt(true));
+  offlineButton.addEventListener('click', () => exportOriginalPpt(true, true));
   get('html-download').addEventListener('click', () => {
     if (source) download(originalFile || source, 'text/html;charset=utf-8', originalFile?.name || title + '.html');
   });
